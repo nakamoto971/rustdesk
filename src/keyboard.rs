@@ -967,6 +967,11 @@ fn is_letter_key_4_lock_modes(event: &Event) -> bool {
     matches!(event.event_type, EventType::KeyPress(key) | EventType::KeyRelease(key) if (is_letter_rdev_key(&key) || is_letter_rdev_key_ex(&key)))
 }
 
+#[inline]
+fn is_lock_key(event: &Event) -> bool {
+    matches!(event.event_type, EventType::KeyPress(key) | EventType::KeyRelease(key) if matches!(key, Key::CapsLock | Key::NumLock | Key::ScrollLock))
+}
+
 fn parse_add_lock_modes_modifiers(
     key_event: &mut KeyEvent,
     lock_modes: i32,
@@ -1076,7 +1081,11 @@ pub fn event_to_key_events(
 
     let is_numpad_key = is_numpad_key(&event);
     if keyboard_mode != KeyboardMode::Translate || is_numpad_key {
-        let is_letter_key = is_letter_key_4_lock_modes(&event);
+        // A macOS peer sets its Caps Lock from every key it gets, not only from letters.
+        // Without the state, a digit releases Caps Lock there, and Zhuyin types it as a symbol.
+        // The lock keys are left out: the peer replays them, and would undo its own change.
+        let is_letter_key = is_letter_key_4_lock_modes(&event)
+            || (peer == OS_LOWER_MACOS && !is_lock_key(&event));
         for key_event in &mut key_events {
             if let Some(lock_modes) = _lock_modes {
                 parse_add_lock_modes_modifiers(key_event, lock_modes, is_numpad_key, is_letter_key);
@@ -1785,7 +1794,60 @@ impl UnicodePacket {
 
 #[cfg(test)]
 mod tests {
-    use super::UnicodePacket;
+    use super::{event_to_key_events, UnicodePacket};
+    use base::message_proto::{ControlKey, KeyboardMode};
+    use rdev::{Event, EventType, Key};
+    use std::time::SystemTime;
+
+    const CAPS_LOCK_ON: i32 = 1 << 1;
+
+    fn key_press(key: Key) -> Event {
+        #[cfg(target_os = "windows")]
+        let code = rdev::win_scancode_from_key(key).unwrap_or(0);
+        #[cfg(not(target_os = "windows"))]
+        let code = rdev::code_from_key(key).unwrap_or(0);
+        Event {
+            time: SystemTime::now(),
+            unicode: None,
+            platform_code: code as _,
+            position_code: code as _,
+            event_type: EventType::KeyPress(key),
+            usb_hid: 0,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            extra_data: 0,
+        }
+    }
+
+    fn sends_caps_lock(peer: &str, key: Key) -> bool {
+        let events = event_to_key_events(
+            peer.to_owned(),
+            &key_press(key),
+            KeyboardMode::Map,
+            Some(CAPS_LOCK_ON),
+        );
+        assert!(!events.is_empty());
+        events
+            .iter()
+            .all(|e| e.modifiers.contains(&ControlKey::CapsLock.into()))
+    }
+
+    #[test]
+    fn caps_lock_state_is_sent_with_digits_and_symbols_to_macos() {
+        for key in [Key::Num1, Key::Minus, Key::Slash] {
+            assert!(sends_caps_lock("macos", key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn caps_lock_key_itself_carries_no_caps_lock_state_to_macos() {
+        assert!(!sends_caps_lock("macos", Key::CapsLock));
+    }
+
+    #[test]
+    fn caps_lock_state_is_sent_only_with_letters_to_windows() {
+        assert!(sends_caps_lock("windows", Key::KeyA));
+        assert!(!sends_caps_lock("windows", Key::Num1));
+    }
 
     #[test]
     fn unicode_packets_preserve_bmp_and_surrogate_pairs() {
